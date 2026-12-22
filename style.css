@@ -1,0 +1,20 @@
+:root{--bg:#0b1220;--card:#151e2e;--line:#27334a;--blue:#3ea6ff;--green:#3ddc84;--text:#e8eef7;--dim:#8fa0bb}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,sans-serif}
+body{display:flex;flex-direction:column;height:100dvh}
+header{display:flex;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line)}
+header span{color:var(--blue)}small{color:var(--dim)}.ok{color:var(--green)}.bad{color:#ffb454}
+#map{flex:1;background:var(--card)}
+nav{display:flex;overflow-x:auto;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;min-width:72px;background:none;border:0;color:var(--dim);padding:12px 6px}nav button.on{color:var(--blue)}
+#panel,#detail{position:fixed;z-index:1000;left:0;right:0;bottom:calc(46px + env(safe-area-inset-bottom));max-height:65dvh;overflow:auto;background:var(--bg);border-top:1px solid var(--line);border-radius:16px 16px 0 0;padding:14px}
+#detail{z-index:1001}
+@media(min-width:800px){#panel,#detail{left:auto;width:390px;top:45px;max-height:none;border-radius:0;border-left:1px solid var(--line)}}
+h2{margin:0 0 8px;font-size:18px}h3{margin:16px 0 6px;font-size:14px;color:var(--blue)}
+.row{display:block;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);color:var(--text);border-radius:10px;padding:10px;margin:6px 0}
+input,select{width:100%;background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;margin:4px 0;font-size:16px}
+.btn{display:inline-block;background:var(--blue);color:#04101f;border:0;border-radius:8px;padding:9px 12px;margin:4px 4px 4px 0;font-weight:600;text-decoration:none}
+.btn.alt{background:var(--card);color:var(--text);border:1px solid var(--line)}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:8px 0}dt{color:var(--dim)}dd{margin:0}
+img.photo{width:100%;border-radius:10px}.close{float:right}
+.plane{background:none;border:0}.plane svg{fill:var(--blue);stroke:#04101f;stroke-width:1}.plane.sel svg{fill:var(--green)}
+svg.chart{width:100%;height:80px;background:var(--card);border-radius:8px}

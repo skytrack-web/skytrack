@@ -1,0 +1,327 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem('st_' + k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem('st_' + k, JSON.stringify(v)); } catch {} };
+const S = load('settings', { dist: 'km', alt: 'ft', spd: 'kt', style: 'Dark', radius: 10, alerts: false });
+const favs = load('favs', { airports: [], airlines: [], aircraft: [] });
+const follows = load('follows', []);
+const history_ = load('history', {});
+let recents = load('recents', []);
+let me = null, selected = null, following = false, view = 'map', lastData = null, nearFilter = 'all';
+const planes = new Map();
+
+const nm = (a, b, c, d) => { const r = Math.PI / 180, x = Math.sin((c - a) * r / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin((d - b) * r / 2) ** 2; return 2 * 3440.065 * Math.asin(Math.sqrt(x)); };
+const bearing = (a, b, c, d) => { const r = Math.PI / 180, y = Math.sin((d - b) * r) * Math.cos(c * r), x = Math.cos(a * r) * Math.sin(c * r) - Math.sin(a * r) * Math.cos(c * r) * Math.cos((d - b) * r); return (Math.atan2(y, x) / r + 360) % 360; };
+const compass = d => ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(d / 45) % 8];
+const fDist = n => n == null ? '—' : S.dist === 'km' ? (n * 1.852).toFixed(1) + ' km' : n.toFixed(1) + ' NM';
+const fAlt = v => v === 'ground' ? 'On ground' : v == null ? '—' : S.alt === 'ft' ? Math.round(v).toLocaleString() + ' ft' : Math.round(v * .3048).toLocaleString() + ' m';
+const fSpd = v => v == null ? '—' : S.spd === 'kt' ? Math.round(v) + ' kt' : Math.round(v * 1.852) + ' km/h';
+const name = a => (a.flight || '').trim() || a.r || a.hex.toUpperCase();
+const isHeli = a => a.category === 'A7';
+// ADS-B has no "passenger" flag: airline-style callsign on a non-light airframe is an estimate.
+const isAirline = a => /^[A-Z]{3}\d/.test((a.flight || '').trim()) && !['A1', 'A7'].includes(a.category);
+
+async function api(path) {
+  const r = await fetch('/api/' + path);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+
+// ---------- map ----------
+const map = L.map('map', { zoomControl: false, worldCopyJump: true }).setView(load('center', [-27.47, 153.03]), 8);
+const tile = (u, a) => L.tileLayer(u, { attribution: a, maxZoom: 18 });
+const styles = {
+  Dark: tile('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png', '© OpenStreetMap © CARTO'),
+  Standard: tile('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '© OpenStreetMap'),
+  Satellite: tile('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagery © Esri'),
+  Terrain: tile('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', '© OpenStreetMap, OpenTopoMap')
+};
+(styles[S.style] || styles.Dark).addTo(map);
+L.control.layers(styles).addTo(map);
+map.on('baselayerchange', e => { S.style = e.name; save('settings', S); });
+map.on('dragstart', () => following = false);
+map.on('moveend', () => { const c = map.getCenter().wrap(); save('center', [c.lat, c.lng]); });
+const trail = L.polyline([], { color: '#3ddc84', weight: 2 }).addTo(map);
+
+const icon = (a, sel) => L.divIcon({ className: 'plane' + (sel ? ' sel' : ''), iconSize: [28, 28],
+  html: `<svg viewBox="0 0 24 24" width="28" height="28" style="transform:rotate(${Number(a.track ?? a.true_heading) || 0}deg)"><path d="${isHeli(a)
+    ? 'M3 4l8 7V7h2v4l8-7 1 1-8 7.500 8 7.500-1 1-8-7v7h-2v-7l-8 7-1-1 8-7.500L2 5z'
+    : 'M12 2c1 0 1.500 1 1.500 2.500V9l8 5v2l-8-2.500V19l2.500 2v1L12 21l-4 1v-1l2.500-2v-5.500L2.500 16v-2l8-5V4.500C10.500 3 11 2 12 2z'}"/></svg>` });
+
+function ingest(data) {
+  const now = Date.now();
+  for (const a of data.ac) {
+    if (a.lat == null || a.lon == null) continue;
+    let p = planes.get(a.hex);
+    if (!p) {
+      p = { trail: [], marker: L.marker([a.lat, a.lon], { icon: icon(a) }).addTo(map).on('click', () => select(a.hex)) };
+      planes.set(a.hex, p);
+    } else p.marker.setIcon(icon(a, a.hex === selected));
+    const t = data.fetched - (a.seen_pos || 0) * 1000, prev = p.trail.at(-1);
+    if (!data.stale && (!prev || prev[0] !== a.lat || prev[1] !== a.lon)) p.trail.push([a.lat, a.lon]);
+    if (p.trail.length > 300) p.trail.shift();
+    p.a = a; p.t = t; p.got = now;
+  }
+  for (const [hex, p] of planes) if (now - p.got > 60000 && hex !== selected) { p.marker.remove(); planes.delete(hex); }
+}
+
+// Dead reckoning between updates, capped at 15 s so old data never keeps "flying".
+setInterval(() => {
+  for (const [hex, p] of planes) {
+    const a = p.a, dt = Math.min(15, (Date.now() - p.t) / 1000);
+    let lat = a.lat, lon = a.lon;
+    if (a.gs && a.track != null && a.alt_baro !== 'ground') {
+      const d = a.gs * dt / 3600 / 60, r = a.track * Math.PI / 180;
+      lat += d * Math.cos(r); lon += d * Math.sin(r) / Math.cos(a.lat * Math.PI / 180);
+    }
+    p.marker.setLatLng([lat, lon]);
+    if (hex === selected) { trail.setLatLngs(p.trail); if (following) map.panTo([lat, lon], { animate: false }); }
+  }
+}, 1000);
+
+async function poll() {
+  try {
+    if (!document.hidden) {
+      const c = map.getCenter().wrap();
+      const r = Math.min(250, Math.ceil(map.distance(c, map.getBounds().getNorthEast()) / 1852));
+      lastData = await api(`point?lat=${c.lat}&lon=${c.lng}&r=${r}`);
+      ingest(lastData);
+      if (selected) await refreshSelected();
+      const age = Math.round((Date.now() - lastData.fetched) / 1000);
+      $('#status').innerHTML = lastData.stale ? `<span class="bad">Stale data, ${age}s old</span>`
+        : `<span class="ok">●</span> ${planes.size} aircraft · ${esc(lastData.source)} · ${age}s`;
+      if (view === 'Nearby') renderNearby();
+    }
+  } catch (e) { $('#status').innerHTML = `<span class="bad">Offline: ${esc(e.message)}</span>`; }
+  setTimeout(poll, 6000);
+}
+
+async function refreshSelected() {
+  const p = planes.get(selected);
+  if (!p) return;
+  if (Date.now() - p.got > 5000) ingest(await api('hex/' + selected));
+  record(p.a);
+  renderStats();
+}
+
+// ---------- detail ----------
+function record(a) {
+  if (a.lat == null) return;
+  const h = history_[a.hex] ||= { hex: a.hex, samples: [] };
+  Object.assign(h, { name: name(a), type: a.t, reg: a.r, last: Date.now() });
+  const s = h.samples.at(-1);
+  if (!s || Date.now() - s[0] > 10000) h.samples.push([Date.now(), a.lat, a.lon, a.alt_baro === 'ground' ? 0 : a.alt_baro ?? null, a.gs ?? null]);
+  if (h.samples.length > 500) h.samples.shift();
+  const keys = Object.keys(history_).sort((x, y) => history_[y].last - history_[x].last);
+  keys.slice(30).forEach(k => delete history_[k]);
+  save('history', history_);
+}
+
+function chart(samples, i, label, fmt) {
+  const v = samples.filter(s => s[i] != null);
+  if (v.length < 2) return `<h3>${label}</h3><small>Recording… needs two or more samples.</small>`;
+  const max = Math.max(...v.map(s => s[i]), 1), t0 = v[0][0], span = v.at(-1)[0] - t0 || 1;
+  return `<h3>${label} (peak ${fmt(max)})</h3><svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none"><polyline fill="none" stroke="#3ea6ff" stroke-width=".8" points="${v.map(s => `${(s[0] - t0) / span * 100},${39 - s[i] / max * 37}`).join(' ')}"/></svg>`;
+}
+
+let info = null;
+async function select(hex) {
+  selected = hex; info = null; trail.setLatLngs([]);
+  const p = planes.get(hex);
+  if (!p) return;
+  p.marker.setIcon(icon(p.a, true));
+  map.panTo([p.a.lat, p.a.lon]);
+  $('#panel').hidden = true;
+  $('#detail').hidden = false;
+  $('#detail').innerHTML = `<button class="btn alt close" data-act="close">✕</button><h2>${esc(name(p.a))}</h2><div id="extra"><small>Looking up route and photo…</small></div><button class="btn" data-act="follow">Centre on aircraft</button><button class="btn alt" data-act="watch">Follow for alerts</button><button class="btn alt" data-act="fav">Favourite</button><div id="stats"></div>`;
+  record(p.a); renderStats();
+  try { info = await api(`info/${hex.replace('~', '')}?callsign=${encodeURIComponent((p.a.flight || '').trim())}`); }
+  catch { info = {}; }
+  if (selected !== hex) return;
+  const x = info.aircraft, f = info.route;
+  const ap = o => o ? `${esc(o.iata_code || o.icao_code)} ${esc(o.municipality || o.name)}` : '—';
+  $('#extra').innerHTML = (x?.url_photo_thumbnail?.startsWith('https://') ? `<img class="photo" src="${esc(x.url_photo_thumbnail)}" alt="Aircraft photo (airport-data.com)"><small>Photo: airport-data.com</small>` : '<small>No photo available.</small>')
+    + `<dl><dt>Airline</dt><dd>${esc(f?.airline?.name || x?.registered_owner || '—')}</dd><dt>Maker / model</dt><dd>${esc([x?.manufacturer, x?.type].filter(Boolean).join(' ') || p.a.desc || '—')}</dd><dt>Scheduled route</dt><dd>${f ? ap(f.origin) + ' → ' + ap(f.destination) : 'Unknown'}</dd></dl><small>Routes are looked up by callsign and can be wrong. Arrival time and delay status need a paid schedule feed.</small>`;
+}
+
+function renderStats() {
+  const a = planes.get(selected)?.a, el = $('#stats');
+  if (!a || !el) return;
+  const rows = { Registration: a.r, 'Type code': a.t, 'ICAO 24-bit': a.hex.toUpperCase(), Altitude: fAlt(a.alt_baro), 'Ground speed': fSpd(a.gs),
+    'Vertical speed': a.baro_rate == null ? null : a.baro_rate + ' ft/min', Track: a.track == null ? null : Math.round(a.track) + '°',
+    Heading: a.true_heading == null ? null : Math.round(a.true_heading) + '°', Position: `${a.lat?.toFixed(4)}, ${a.lon?.toFixed(4)}`,
+    Squawk: a.squawk, Built: a.year, Distance: me ? fDist(nm(me[0], me[1], a.lat, a.lon)) : null, 'Position age': Math.round(a.seen_pos || 0) + ' s' };
+  const s = history_[a.hex]?.samples || [];
+  el.innerHTML = '<dl>' + Object.entries(rows).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v ?? '—')}</dd>`).join('') + '</dl>' + chart(s, 3, 'Altitude', fAlt) + chart(s, 4, 'Speed', fSpd);
+}
+
+// ---------- panels ----------
+const locate = () => new Promise((ok, no) => {
+  if (!navigator.geolocation) return no(new Error('Location is not supported'));
+  navigator.geolocation.getCurrentPosition(p => { me = [p.coords.latitude, p.coords.longitude]; ok(me); },
+    e => no(new Error(e.message || 'Location refused')), { enableHighAccuracy: true, timeout: 15000 });
+});
+let nearby = [];
+async function updateNearby() {
+  await locate();
+  const d = await api(`point?lat=${me[0]}&lon=${me[1]}&r=100`);
+  ingest(d);
+  nearby = d.ac.filter(a => a.lat != null && a.alt_baro !== 'ground').map(a => ({ a, d: nm(me[0], me[1], a.lat, a.lon) })).sort((x, y) => x.d - y.d);
+  checkRadius();
+}
+const planeRow = (a, extra = '') => `<button class="row" data-hex="${esc(a.hex)}"><b>${esc(name(a))}</b> ${esc(a.t || '')}<br><small>${extra}${fAlt(a.alt_baro)} · ${fSpd(a.gs)}</small></button>`;
+function renderNearby() {
+  const f = { all: () => true, airline: isAirline, heli: isHeli, fav: a => favs.airlines.some(c => (a.flight || '').startsWith(c)) }[nearFilter];
+  const list = nearby.filter(x => f(x.a)).slice(0, 20);
+  $('#list').innerHTML = !me ? '<small>Allow location to see aircraft near you.</small>' : list.length
+    ? list.map(x => planeRow(x.a, `${fDist(x.d)} ${compass(bearing(me[0], me[1], x.a.lat, x.a.lon))} · `)).join('') : '<small>No matching aircraft within 100 NM.</small>';
+}
+
+const panels = {
+  Nearby() {
+    $('#panel').innerHTML = `<h2>Nearby</h2><select id="nf"><option value="all">All aircraft</option><option value="airline">Airline flights (estimated)</option><option value="heli">Helicopters</option><option value="fav">Favourite airlines</option></select><div id="list"><small>Finding you…</small></div>`;
+    $('#nf').value = nearFilter;
+    $('#nf').onchange = e => { nearFilter = e.target.value; renderNearby(); };
+    updateNearby().then(renderNearby).catch(e => $('#list').innerHTML = `<small class="bad">${esc(e.message)}. Location needs HTTPS or localhost.</small>`);
+  },
+  ATC() {
+    $('#panel').innerHTML = `<h2>ATC radio</h2><p><small>LiveATC does not allow other apps to use its streams, so audio and replay open on LiveATC's own site. Coverage varies by country and airport.</small></p><a class="btn alt" target="_blank" rel="noopener" href="https://www.liveatc.net/archive.php">Recordings (LiveATC archive)</a><h3>Find an airport</h3><input id="q" placeholder="Name, city, ICAO or IATA"><div id="list"></div><h3>Favourites</h3>${apRows(favs.airports)}<h3>Recently opened</h3>${apRows(recents)}`;
+    searchAirports();
+  },
+  Airports() {
+    $('#panel').innerHTML = `<h2>Airports</h2><input id="q" placeholder="Name, city, ICAO or IATA"><div id="list"></div><h3>Favourites</h3>${apRows(favs.airports)}`;
+    searchAirports();
+  },
+  Search() {
+    $('#panel').innerHTML = `<h2>Flight search</h2><select id="kind"><option value="callsign">Callsign (e.g. QFA1)</option><option value="reg">Registration</option><option value="type">Aircraft type code (B738)</option><option value="hex">ICAO hex</option></select><input id="term"><button class="btn" data-act="search">Search</button><p><small>Airlines: use the callsign, such as QFA1, not the ticket number QF1. To search by airport or route, open it under Airports.</small></p><div id="list"></div>`;
+  },
+  History() {
+    const list = Object.values(history_).sort((a, b) => b.last - a.last);
+    $('#panel').innerHTML = `<h2>Flight history</h2><p><small>Flights you have opened, recorded on this device.</small></p>` + (list.map(h => `<button class="row" data-hist="${esc(h.hex)}"><b>${esc(h.name)}</b> ${esc(h.type || '')}<br><small>${new Date(h.last).toLocaleString()} · ${Math.round((h.samples.at(-1)?.[0] - h.samples[0]?.[0]) / 60000) || 0} min tracked</small></button>`).join('') || '<small>Nothing yet. Tap an aircraft on the map.</small>');
+  },
+  Settings() {
+    const sel = (k, label, opts) => `<label>${label}<select data-set="${k}">${opts.map(o => `<option ${S[k] === o ? 'selected' : ''}>${o}</option>`).join('')}</select></label>`;
+    $('#panel').innerHTML = `<h2>Settings</h2>${sel('dist', 'Distance', ['km', 'NM'])}${sel('alt', 'Altitude', ['ft', 'm'])}${sel('spd', 'Speed', ['kt', 'km/h'])}<label>Favourite airline codes (e.g. QFA, VOZ)<input id="al" value="${esc(favs.airlines.join(', '))}"></label><h3>Alerts</h3><p><small>Alerts only work while this app is open.</small></p><label>Nearby alert radius (${S.dist})<input id="rad" type="number" min="1" value="${S.radius}"></label><button class="btn" data-act="alerts">${S.alerts ? 'Turn off' : 'Turn on'} alerts</button><h3>Followed aircraft</h3>${follows.map((f, i) => `<button class="row" data-unfollow="${i}">${esc(f.name)} <small>· tap to remove</small></button>`).join('') || '<small>None.</small>'}<h3>Favourite aircraft</h3>${favs.aircraft.map(f => `<button class="row" data-find="${esc(f.hex)}">${esc(f.name)}</button>`).join('') || '<small>None.</small>'}<h3>Data</h3><small>Positions: airplanes.live, backup adsb.lol. Aircraft and routes: adsbdb. Airports: OurAirports. Weather: aviationweather.gov. Personal, non-commercial use.</small>`;
+    $('#al').onchange = e => { favs.airlines = e.target.value.toUpperCase().split(/[\s,]+/).filter(Boolean); save('favs', favs); };
+    $('#rad').onchange = e => { S.radius = Math.max(1, +e.target.value || 10); save('settings', S); };
+  }
+};
+const apRows = list => list.map(a => `<button class="row" data-ap="${esc(a.icao)}">${esc(a.icao)} · ${esc(a.name)}</button>`).join('') || '<small>None yet.</small>';
+function searchAirports() {
+  let timer;
+  $('#q').oninput = e => { clearTimeout(timer); timer = setTimeout(async () => {
+    const q = e.target.value.trim();
+    if (q.length < 2) return $('#list').innerHTML = '';
+    $('#list').innerHTML = '<small>Loading…</small>';
+    try { const r = await api('airports?q=' + encodeURIComponent(q)); $('#list').innerHTML = r.length ? apRows(r) : '<small>No airports found.</small>'; }
+    catch (err) { $('#list').innerHTML = `<small class="bad">${esc(err.message)}</small>`; }
+  }, 300); };
+}
+
+let airport = null;
+async function openAirport(icao) {
+  const fromATC = view === 'ATC';
+  $('#panel').innerHTML = '<small>Loading airport…</small>';
+  try {
+    const a = airport = await api('airport/' + encodeURIComponent(icao));
+    recents = [{ icao: a.icao, name: a.name }, ...recents.filter(r => r.icao !== a.icao)].slice(0, 6); save('recents', recents);
+    map.setView([a.lat, a.lon], 11);
+    const freqs = `<h3>Frequencies (MHz)</h3><dl>${a.freqs.map(f => `<dt>${esc(f.type)} ${esc(f.description)}</dt><dd>${esc(f.frequency_mhz)}</dd>`).join('') || '<dt>None listed</dt><dd></dd>'}</dl>`;
+    const listen = `<a class="btn" target="_blank" rel="noopener" href="https://www.liveatc.net/search/?icao=${encodeURIComponent(a.icao)}">Listen on LiveATC</a>`;
+    const rest = `<h3>Weather (METAR)</h3><small>${esc(a.metar || 'Not available')}</small><h3>Runways</h3>${a.runways.map(r => `<div>${esc(r.le_ident)}/${esc(r.he_ident)} · ${esc(r.length_ft)} ft · ${esc(r.surface)}</div>`).join('') || '<small>None listed</small>'}`;
+    const near = [...planes.values()].map(p => ({ a: p.a, d: nm(a.lat, a.lon, p.a.lat, p.a.lon) })).filter(x => x.d < 40).sort((x, y) => x.d - y.d).slice(0, 15);
+    $('#panel').innerHTML = `<h2>${esc(a.name)}</h2><small>${esc(a.icao)} ${esc(a.iata)} · ${esc(a.city)}, ${esc(a.country)} · elev ${esc(a.elev || '?')} ft · ${a.lat.toFixed(4)}, ${a.lon.toFixed(4)}</small><p>${listen}<button class="btn alt" data-act="favap">Favourite</button><button class="btn alt" data-act="hide">Show map</button></p>`
+      + (fromATC ? freqs + rest : rest + freqs)
+      + `<h3>Aircraft within 40 NM</h3>${near.map(x => planeRow(x.a, fDist(x.d) + ' · ')).join('') || '<small>Loading with the next map update; reopen to see them.</small>'}<p><small>Arrival and departure boards need a paid schedule feed and are not included.</small></p>`;
+  } catch (e) { $('#panel').innerHTML = `<small class="bad">${esc(e.message)}</small>`; }
+}
+
+async function find(kind, term) {
+  const d = await api(`${kind}/${encodeURIComponent(term)}`);
+  ingest(d);
+  return d.ac.filter(a => a.lat != null);
+}
+
+// ---------- alerts ----------
+const alerted = new Map();
+function notify(msg) {
+  if (!S.alerts) return;
+  if (window.Notification?.permission === 'granted') { try { new Notification('SkyTrack Live', { body: msg }); return; } catch {} }
+  $('#status').textContent = msg;
+}
+function checkRadius() {
+  const r = S.dist === 'km' ? S.radius / 1.852 : S.radius;
+  for (const x of nearby) if (x.d <= r && Date.now() - (alerted.get(x.a.hex) || 0) > 9e5) { alerted.set(x.a.hex, Date.now()); notify(`${name(x.a)} is ${fDist(x.d)} away`); }
+}
+// Takeoff / landing = observed change between ground and airborne.
+async function watch() {
+  if (S.alerts) {
+    try {
+      for (const f of follows) {
+        const a = (await api(`${f.kind}/${f.code}`)).ac[0];
+        if (!a) continue;
+        const ground = a.alt_baro === 'ground';
+        if (f.ground === true && !ground) notify(`${f.name} has taken off`);
+        if (f.ground === false && ground) notify(`${f.name} has landed`);
+        f.ground = ground;
+      }
+      save('follows', follows);
+      if (me) await updateNearby();
+    } catch {}
+  }
+  setTimeout(watch, 30000);
+}
+
+// ---------- navigation ----------
+const tabs = ['map', 'Nearby', 'ATC', 'Airports', 'Search', 'History', 'Settings'];
+$('nav').innerHTML = tabs.map(t => `<button data-tab="${t}">${t === 'map' ? 'Live Map' : t}</button>`).join('');
+function show(t) {
+  view = t;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+  $('#detail').hidden = true;
+  $('#panel').hidden = t === 'map';
+  panels[t]?.();
+}
+document.addEventListener('click', async e => {
+  const el = e.target.closest('button');
+  if (!el) return;
+  const d = el.dataset, a = planes.get(selected)?.a;
+  if (d.tab) show(d.tab);
+  else if (d.hex) select(d.hex);
+  else if (d.ap) openAirport(d.ap);
+  else if (d.find) { const r = await find('hex', d.find).catch(() => []); r[0] ? select(r[0].hex) : el.textContent += ' (not currently detected)'; }
+  else if (d.hist) {
+    const h = history_[d.hist];
+    selected = null; following = false;
+    trail.setLatLngs(h.samples.map(s => [s[1], s[2]]));
+    if (h.samples.length) map.fitBounds(trail.getBounds().pad(.3), { maxZoom: 11 });
+    $('#panel').hidden = true; $('#detail').hidden = false;
+    $('#detail').innerHTML = `<button class="btn alt close" data-act="close">✕</button><h2>${esc(h.name)} (recorded)</h2><button class="btn" data-find="${esc(h.hex)}">Find live</button>${chart(h.samples, 3, 'Altitude', fAlt)}${chart(h.samples, 4, 'Speed', fSpd)}`;
+  }
+  else if (d.unfollow) { follows.splice(+d.unfollow, 1); save('follows', follows); panels.Settings(); }
+  else if (d.act === 'close') { $('#detail').hidden = true; selected = null; following = false; trail.setLatLngs([]); }
+  else if (d.act === 'hide') $('#panel').hidden = true;
+  else if (d.act === 'follow' && a) { following = !following; el.textContent = following ? 'Stop centring' : 'Centre on aircraft'; }
+  else if (d.act === 'watch' && a) {
+    const cs = (a.flight || '').trim(), kind = cs ? 'callsign' : 'hex', code = cs || a.hex;
+    if (!follows.some(f => f.code === code)) follows.push({ kind, code, name: name(a), ground: a.alt_baro === 'ground' });
+    save('follows', follows); el.textContent = 'Followed (enable alerts in Settings)';
+  }
+  else if (d.act === 'fav' && a) { if (!favs.aircraft.some(f => f.hex === a.hex)) favs.aircraft.push({ hex: a.hex, name: name(a) }); save('favs', favs); el.textContent = 'Saved'; }
+  else if (d.act === 'favap' && airport) { if (!favs.airports.some(f => f.icao === airport.icao)) favs.airports.push({ icao: airport.icao, name: airport.name }); save('favs', favs); el.textContent = 'Saved'; }
+  else if (d.act === 'alerts') { S.alerts = !S.alerts; if (S.alerts) { await window.Notification?.requestPermission?.(); locate().catch(() => {}); } save('settings', S); panels.Settings(); }
+  else if (d.act === 'search') {
+    const term = $('#term').value.trim().replace(/\s/g, '');
+    if (!term) return;
+    $('#list').innerHTML = '<small>Searching…</small>';
+    try { const r = await find($('#kind').value, term); $('#list').innerHTML = r.slice(0, 50).map(x => planeRow(x)).join('') || '<small>No aircraft currently broadcasting that.</small>'; }
+    catch (err) { $('#list').innerHTML = `<small class="bad">${esc(err.message)}</small>`; }
+  }
+});
+document.addEventListener('change', e => { const k = e.target.dataset.set; if (k) { S[k] = e.target.value; save('settings', S); if (k === 'dist') panels.Settings(); } });
+show('map');
+const q = new URLSearchParams(location.search).get('hex');
+poll().then(() => q && find('hex', q).then(r => r[0] && select(r[0].hex)).catch(() => {}));
+watch();
